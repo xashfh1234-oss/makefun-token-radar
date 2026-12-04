@@ -7,14 +7,15 @@ export const MODEL_VERSION = 'peer-radar-2';
 export const EARLY_ROWS = 4000;
 export const LIVE_ROWS = 24;
 export interface FarmStep { text:string; cost:string; time:string }
-export interface BoardRow extends SnapshotProtocol { rank:number; token_status:'pre-token'; age_days:number|null; implied_value_usd:number; model:{peer_multiple:number; peer_source:string; growth_pct:number; growth_multiplier:number; maturity_multiplier:number; chain_multiplier:number; age_days:number|null}; farm_steps:string[]; watchlist:boolean }
+export interface BoardRow extends SnapshotProtocol { rank:number; token_status:'pre-token'; age_days:number|null; low_value_usd:number; implied_value_usd:number; high_value_usd:number; model:{peer_multiple:number; p25_multiple:number; p75_multiple:number; peer_source:string; growth_pct:number; growth_multiplier:number; maturity_multiplier:number; chain_multiplier:number; age_days:number|null}; farm_steps:string[]; watchlist:boolean }
 export type RadarRow = BoardRow;
 export type LiveRow = SnapshotProtocol & { multiple:number };
 export interface RadarData { as_of:string; source:string; floor_usd:number; model:ModelConstants; model_version:string; watchlist_size:number; watchlist_covered:number; board_size:number; early_size:number; live_size:number; global_multiple:number; global_peer_count:number; categories:Record<string,CategoryStats>; rows:RadarRow[]; live:LiveRow[] }
-interface CategoryStats { name:string; peer_count:number; median_multiple:number|null; peer_multiple:number; peer_source:string; peers:LiveRow[]; candidate_count:number; implied_value_usd:number }
+interface CategoryStats { name:string; peer_count:number; median_multiple:number|null; p25_multiple:number; peer_multiple:number; p75_multiple:number; peer_source:string; peers:LiveRow[]; candidate_count:number; implied_value_usd:number }
 export class SnapshotError extends Error { constructor(message:string) { super(message); this.name='SnapshotError'; } }
 const clamp=(n:number,a:number,b:number)=>Math.max(a,Math.min(b,n));
-const median=(v:number[])=>{ const a=[...v].sort((x,y)=>x-y); const i=Math.floor(a.length/2); return a.length ? (a.length%2 ? a[i]! : (a[i-1]!+a[i]!)/2) : null; };
+const pct=(v:number[],q:number)=>{ const a=[...v].sort((x,y)=>x-y); if(!a.length)return null; const pos=(a.length-1)*q, lo=Math.floor(pos), hi=Math.ceil(pos); return a[lo]!+(a[hi]!-a[lo]!)*(pos-lo); };
+const median=(v:number[])=>pct(v,0.5);
 export function ageDays(asOf:string, listedAt:string|null):number|null { if (!listedAt) return null; const a=Date.parse(asOf), b=Date.parse(listedAt); return Number.isFinite(a)&&Number.isFinite(b)?Math.max(0,Math.floor((a-b)/86400000)):null; }
 export function isPreToken(p:SnapshotProtocol):boolean { return p.mcap_usd===null && p.gecko_id===null && p.symbol===null; }
 const VERSIONED=/\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -26,9 +27,11 @@ function peerData(snapshot:Snapshot, model:ModelConstants) {
   const live:LiveRow[]=snapshot.protocols.filter(p=>!isPreToken(p) && p.mcap_usd!==null && p.mcap_usd>0 && p.tvl_usd>0).map(p=>({...p,multiple:p.mcap_usd!/p.tvl_usd}));
   const globalRaw=median(live.map(p=>p.multiple));
   const global=clamp(globalRaw ?? 1,model.multiple_floor,model.multiple_cap);
+  const gP25=clamp(pct(live.map(p=>p.multiple),0.25) ?? global*0.65,model.multiple_floor,model.multiple_cap);
+  const gP75=clamp(pct(live.map(p=>p.multiple),0.75) ?? global*1.5,model.multiple_floor,model.multiple_cap);
   const groups:Record<string,CategoryStats>={};
-  for (const p of snapshot.protocols) { const key=category(p); if (!groups[key]) groups[key]={name:key,peer_count:0,median_multiple:null,peer_multiple:global,peer_source:'global',peers:[],candidate_count:0,implied_value_usd:0}; }
-  for (const key of Object.keys(groups)) { const peers=live.filter(p=>category(p)===key).sort((a,b)=>b.mcap_usd!-a.mcap_usd! || a.slug.localeCompare(b.slug)); const m=median(peers.map(p=>p.multiple)); Object.assign(groups[key]!,{peer_count:peers.length,median_multiple:m,peer_multiple:clamp(m ?? global,model.multiple_floor,model.multiple_cap),peer_source:m===null?'global':'category',peers:peers.slice(0,5)}); }
+  for (const p of snapshot.protocols) { const key=category(p); if (!groups[key]) groups[key]={name:key,peer_count:0,median_multiple:null,p25_multiple:gP25,peer_multiple:global,p75_multiple:gP75,peer_source:'global',peers:[],candidate_count:0,implied_value_usd:0}; }
+  for (const key of Object.keys(groups)) { const peers=live.filter(p=>category(p)===key).sort((a,b)=>b.mcap_usd!-a.mcap_usd! || a.slug.localeCompare(b.slug)); const ms=peers.map(p=>p.multiple); const m=median(ms); const p25=peers.length>=3?clamp(pct(ms,0.25)??gP25,model.multiple_floor,model.multiple_cap):gP25; const p75=peers.length>=3?clamp(pct(ms,0.75)??gP75,model.multiple_floor,model.multiple_cap):gP75; Object.assign(groups[key]!,{peer_count:peers.length,median_multiple:m,p25_multiple:p25,peer_multiple:clamp(m ?? global,model.multiple_floor,model.multiple_cap),p75_multiple:p75,peer_source:m===null?'global':'category',peers:peers.slice(0,5)}); }
   return {live,global,groups};
 }
 export function impliedValue(p:SnapshotProtocol,asOf:string,model:ModelConstants=MODEL,peerMultiple=1) {
@@ -42,20 +45,25 @@ export function impliedValue(p:SnapshotProtocol,asOf:string,model:ModelConstants
 export function stepText(s:FarmStep):string { return `${s.text} Cost: ${s.cost}. Time: ${s.time}.`; }
 export function farmSteps(p:SnapshotProtocol,age:number|null):FarmStep[] {
   const chain=p.chains[0] || 'the supported chain', c=(p.category || '').toLowerCase();
+  const isMainnet=/^ethereum$/i.test(chain);
+  const gasFund=isMainnet?'$25–$60 ETH for L1 gas; no deposit yet':'$2–$10 gas asset; no deposit yet';
+  const gasTx=isMainnet?'$8–$25 L1 gas':'$0.05–$2.00 gas';
   const action=c.includes('lend')||c.includes('cdp')?'Supply assets to a core lending market and, if appropriate, make a small overcollateralized borrow':c.includes('dex')||c.includes('liquidity')?'Swap a small amount and provide balanced liquidity to a liquid pool':c.includes('bridge')?'Bridge a small stablecoin amount and use it on the destination':c.includes('stak')?'Stake the supported asset and retain the receipt token':c.includes('perpetual')||c.includes('derivative')?'Open and close a small, low-leverage position':c.includes('yield')||c.includes('vault')||c.includes('curator')?'Deposit into a core vault and retain its shares':c.includes('stable')?'Mint or deposit the supported stable asset':`Use a core ${p.category || 'protocol'} product with a small position`;
   const hold=age!==null && age<180?'6–8 weeks':'4–6 weeks';
   return [
-    {text:`Prepare a dedicated wallet for ${p.name} on ${chain}; verify the app and fund it with the chain's gas asset.`,cost:'$5–$20 for gas; no deposit yet',time:'10–15 minutes'},
-    {text:`${action} on ${chain} using ${p.name}.`,cost:'$100–$500 capital plus an estimated $1–$15 gas',time:'15–30 minutes'},
-    {text:`Repeat a relevant ${p.category || 'product'} action on ${chain} periodically and record transaction dates; eligibility is unconfirmed.`,cost:'$1–$15 gas per visit, with capital reused',time:`10 minutes weekly for ${hold}`},
-    {text:`Review position risks and any published rewards terms for ${p.name}, then withdraw when the plan ends.`,cost:'$1–$15 estimated exit gas; capital remains at risk',time:`15 minutes after ${hold}`}
+    {text:`Prepare a dedicated wallet for ${p.name} on ${chain}; verify the app and fund it with the chain's gas asset.`,cost:gasFund,time:'10–15 minutes'},
+    {text:`${action} on ${chain} using ${p.name}.`,cost:`$100–$500 capital plus ${gasTx}`,time:'15–30 minutes'},
+    {text:`Repeat a relevant ${p.category || 'product'} action on ${chain} periodically and record transaction dates; eligibility is unconfirmed.`,cost:`${gasTx} per visit, with capital reused`,time:`10 minutes weekly for ${hold}`},
+    {text:`Review position risks and any published rewards terms for ${p.name}, then withdraw when the plan ends.`,cost:`${gasTx} estimated exit fee; capital remains at risk`,time:`15 minutes after ${hold}`}
   ];
 }
 export function buildBoard(snapshot:Snapshot,model:ModelConstants=MODEL):BoardRow[] {
   const {groups}=peerData(snapshot,model); const watch=new Set(snapshot.watchlist);
   return snapshot.protocols.filter(p=>isRankable(p)||watch.has(p.slug)).map(p=>{
     const stats=groups[category(p)]!; const v=impliedValue(p,snapshot.as_of,model,stats.peer_multiple);
-    return {...p,rank:0,token_status:'pre-token' as const,age_days:v.age,implied_value_usd:v.implied,watchlist:watch.has(p.slug),model:{peer_multiple:stats.peer_multiple,peer_source:stats.peer_source,growth_pct:v.growthPct,growth_multiplier:v.growthMult,maturity_multiplier:v.maturityMult,chain_multiplier:v.chainMult,age_days:v.age},farm_steps:farmSteps(p,v.age).map(stepText)};
+    const low=Math.max(1,Math.round(v.implied*(stats.p25_multiple/stats.peer_multiple)));
+    const high=Math.max(v.implied,Math.round(v.implied*(stats.p75_multiple/stats.peer_multiple)));
+    return {...p,rank:0,token_status:'pre-token' as const,age_days:v.age,low_value_usd:low,implied_value_usd:v.implied,high_value_usd:high,watchlist:watch.has(p.slug),model:{peer_multiple:stats.peer_multiple,p25_multiple:stats.p25_multiple,p75_multiple:stats.p75_multiple,peer_source:stats.peer_source,growth_pct:v.growthPct,growth_multiplier:v.growthMult,maturity_multiplier:v.maturityMult,chain_multiplier:v.chainMult,age_days:v.age},farm_steps:farmSteps(p,v.age).map(stepText)};
   }).sort((a,b)=>b.implied_value_usd-a.implied_value_usd || a.slug.localeCompare(b.slug)).map((r,i)=>({...r,rank:i+1}));
 }
 export function liveRows(snapshot:Snapshot):LiveRow[] { return peerData(snapshot,MODEL).live.sort((a,b)=>b.mcap_usd!-a.mcap_usd!).slice(0,LIVE_ROWS); }
